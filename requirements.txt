@@ -2,6 +2,8 @@ fastapi
 uvicorn
 firebase-admin
 google-genai
-pydantic
+pydantic[email]
+email-validator
+requests
 python-multipart
 python-dotenv
