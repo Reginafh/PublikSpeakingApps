@@ -1,4 +1,5 @@
 import os
+import json
 import random
 import uvicorn
 import smtplib
@@ -19,10 +20,12 @@ FIREBASE_API_KEY = os.getenv("FIREBASE_API_KEY")
 SENDER_EMAIL = os.getenv("SENDER_EMAIL")
 SENDER_PASSWORD = os.getenv("SENDER_PASSWORD")
 
-# Inisialisasi Firebase Admin SDK
-cred = credentials.Certificate("ServiceAccountKey.json")
-
 if not firebase_admin._apps:
+    firebase_env = os.getenv("FIREBASE_SERVICE_ACCOUNT")
+    if firebase_env:
+        cred = credentials.Certificate(json.loads(firebase_env))
+    else:
+        cred = credentials.Certificate("ServiceAccountKey.json")
     firebase_admin.initialize_app(cred)
 
 db = firestore.client()
