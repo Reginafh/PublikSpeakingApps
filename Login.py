@@ -1,38 +1,37 @@
 import os
 import json
-import random
-import uvicorn
-import smtplib
 import requests
+from datetime import datetime
+from typing import Optional
 import firebase_admin
-from datetime import datetime, timedelta, timezone
-from firebase_admin import credentials, firestore, auth
-from fastapi import FastAPI, HTTPException
+from firebase_admin import credentials, auth, firestore
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr, field_validator
-from email.mime.text import MIMEText
+from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
 
-# Memuat variabel lingkungan
 load_dotenv()
 
-FIREBASE_API_KEY = os.getenv("FIREBASE_API_KEY")
-SENDER_EMAIL = os.getenv("SENDER_EMAIL")
-SENDER_PASSWORD = os.getenv("SENDER_PASSWORD")
-
+# ==========================================
+# INISIALISASI FIREBASE ADMIN SDK
+# ==========================================
 if not firebase_admin._apps:
     firebase_env = os.getenv("FIREBASE_SERVICE_ACCOUNT")
     if firebase_env:
-        cred = credentials.Certificate(json.loads(firebase_env))
+        cred = credentials.Certificate(json.loads(firebase_env, strict=False))
     else:
-        cred = credentials.Certificate("ServiceAccountKey.json")
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        key_path = os.path.join(base_dir, "ServiceAccountKey.json")
+        if not os.path.exists(key_path):
+            key_path = "ServiceAccountKey.json"
+        cred = credentials.Certificate(key_path)
     firebase_admin.initialize_app(cred)
 
-db = firestore.client()
+FIREBASE_API_KEY = os.getenv("FIREBASE_API_KEY", "")
 
-app = FastAPI(title="SpeakUp Backend API")
+app = FastAPI(title="SpeakUp API", version="1.1.0")
 
-# Integrasi Frontend: Middleware CORS (Membuka akses untuk Frontend Mobile/Web)
+# Izinkan akses dari React Native / Expo Go / Web
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -41,358 +40,242 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-from Home import router as home_router
-from Upload import router as upload_router
-app.include_router(home_router)
-app.include_router(upload_router)
 
-@app.get("/")
-def read_root():
-    return {"message": "Server FastAPI SpeakUp Berhasil Berjalan!"}
-
-
-class RegisterModel(BaseModel):
-    email: EmailStr
-    password: str
-
-    @field_validator('email', 'password')
-    @classmethod
-    def check_not_empty(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("Email dan password tidak boleh kosong atau hanya berisi spasi.")
-        return v
-
-    # BUG 4 FIX: Validasi panjang password minimal 6 karakter di Pydantic
-    @field_validator('password')
-    @classmethod
-    def check_password_length(cls, v: str) -> str:
-        if len(v) < 6:
-            raise ValueError("Password minimal terdiri dari 6 karakter.")
-        return v
-
-
-class LoginWithPasswordModel(BaseModel):
-    email: EmailStr
-    password: str
-
-    @field_validator('email', 'password')
-    @classmethod
-    def check_not_empty(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("Email dan password tidak boleh kosong atau hanya berisi spasi.")
-        return v
-
-
-class VerifyOTPModel(BaseModel):
-    email: EmailStr
-    otp_code: str
-
-    @field_validator('otp_code')
-    @classmethod
-    def check_otp_format(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("Kode OTP tidak boleh kosong.")
-        if not v.isdigit():
-            raise ValueError("Format OTP harus berupa angka")
-        return v
-
-
-class ResendOTPModel(BaseModel):
-    email: EmailStr
-
-
-class ResetPasswordModel(BaseModel):
-    email: EmailStr
-
-
-class GoogleLoginModel(BaseModel):
+# ==========================================
+# SCHEMAS REQUEST
+# ==========================================
+class GoogleLoginRequest(BaseModel):
     id_token: str
 
 
-def send_otp_via_email(target_email: str, otp_code: str):
-    if not SENDER_EMAIL or not SENDER_PASSWORD:
+class EmailLoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class EmailRegisterRequest(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+
+
+class SyncUserRequest(BaseModel):
+    user_id: str
+    email: str = ""
+    name: str = ""
+
+
+# ==========================================
+# HELPER FIRESTORE USER & DAILY TOKEN RESET
+# ==========================================
+def get_or_create_user_profile(uid: str, email: str, name: str, provider: str) -> dict:
+    db = firestore.client()
+    user_ref = db.collection("users").document(uid)
+    user_doc = user_ref.get()
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    if not user_doc.exists:
+        user_data = {
+            "user_id": uid,
+            "email": email,
+            "name": name or (email.split("@")[0] if email else "User"),
+            "auth_provider": provider,
+            "tokens": 5,
+            "last_token_reset": today_str,
+            "created_at": datetime.now().isoformat(),
+        }
+        user_ref.set(user_data)
+        return user_data
+
+    user_data = user_doc.to_dict() or {}
+    if user_data.get("last_token_reset") != today_str:
+        new_tokens = max(user_data.get("tokens", 0), 5)
+        user_ref.update({"tokens": new_tokens, "last_token_reset": today_str})
+        user_data["tokens"] = new_tokens
+        user_data["last_token_reset"] = today_str
+
+    return user_data
+
+
+def decode_bearer_token(authorization: Optional[str]) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
-            status_code=500, 
-            detail="Konfigurasi email pengirim belum diatur di file .env"
+            status_code=401,
+            detail="Header Authorization: Bearer <id_token> wajib disertakan."
         )
-
-    subject = "Kode OTP Verifikasi - SpeakUp"
-    body = f"""Halo,
-
-Berikut adalah kode OTP verifikasi akun SpeakUp kamu:
-{otp_code}
-
-Kode ini berlaku selama 5 menit. Mohon tidak membagikan kode ini kepada siapapun.
-
-Salam hangat,
-Tim SpeakUp
-"""
-
-    msg = MIMEText(body, 'plain')
-    msg['Subject'] = subject
-    msg['From'] = SENDER_EMAIL
-    msg['To'] = target_email
-
-    with smtplib.SMTP('smtp.gmail.com', 587) as server:
-        server.starttls()
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
-        server.sendmail(SENDER_EMAIL, target_email, msg.as_string())
-
-
-def send_reset_password_email(target_email: str, reset_link: str):
-    """Pengiriman link reset password via SMTP"""
-    if not SENDER_EMAIL or not SENDER_PASSWORD:
-        raise HTTPException(
-            status_code=500, 
-            detail="Konfigurasi email pengirim belum diatur di file .env"
-        )
-
-    subject = "Reset Password - SpeakUp"
-    body = f"""Halo,
-
-Kami menerima permintaan untuk meriset password akun SpeakUp kamu.
-
-Silakan klik tautan di bawah ini untuk meriset password kamu:
-{reset_link}
-
-Jika kamu tidak meminta reset password, silakan abaikan email ini.
-
-Salam hangat,
-Tim SpeakUp
-"""
-
-    msg = MIMEText(body, 'plain')
-    msg['Subject'] = subject
-    msg['From'] = SENDER_EMAIL
-    msg['To'] = target_email
-
-    with smtplib.SMTP('smtp.gmail.com', 587) as server:
-        server.starttls()
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
-        server.sendmail(SENDER_EMAIL, target_email, msg.as_string())
-
-
-def generate_and_save_otp(email: str):
-    """
-    Membuat OTP acak dan menyimpannya menggunakan Native Firestore Timestamp (BUG 3 NATIVE TIMESTAMP FIX)
-    """
-    generated_otp = str(random.randint(100000, 999999))
-    now = datetime.now(timezone.utc)
-    expiration_time = now + timedelta(minutes=5)
-
-    doc_ref = db.collection("otp_requests").document(email)
-    
-    # Firestore menyimpan objek datetime Python sebagai Native Timestamp secara otomatis
-    doc_ref.set({
-        "otp_code": generated_otp,
-        "expires_at": expiration_time,
-        "created_at": now,
-        "is_used": False
-    })
-
-    send_otp_via_email(email, generated_otp)
-
-# 1. REGISTRATION (BUG 4 FIX)
-@app.post("/auth/register")
-def register(data: RegisterModel):
-    created_user = None
-    email_clean = data.email.strip().lower()
-    
+    token = authorization.split("Bearer ", 1)[1].strip()
     try:
-        created_user = auth.create_user(
-            email=email_clean,
-            password=data.password,
-            email_verified=False
+        return auth.verify_id_token(token)
+    except Exception as e:
+        raise HTTPException(
+            status_code=401,
+            detail=f"Session token tidak valid atau sudah kedaluwarsa: {str(e)}"
         )
-        
-        generate_and_save_otp(email_clean)
-        
+
+
+# ==========================================
+# ENDPOINTS AUTENTIKASI & SESSION
+# ==========================================
+@app.get("/")
+def health_check():
+    return {"status": "online", "service": "SpeakUp Backend API"}
+
+
+@app.post("/api/login/google")
+async def login_with_google(payload: GoogleLoginRequest):
+    """Verifikasi Firebase ID Token hasil Google Sign-In dari frontend."""
+    try:
+        decoded_token = auth.verify_id_token(payload.id_token)
+        uid = decoded_token["uid"]
+        email = decoded_token.get("email", "")
+        name = decoded_token.get("name", email.split("@")[0] if email else "User")
+
+        user_data = get_or_create_user_profile(uid, email, name, provider="google")
+
         return {
             "status": "success",
-            "message": f"Akun {email_clean} berhasil dibuat. Kode OTP telah dikirim ke email kamu."
+            "user_id": uid,
+            "id_token": payload.id_token,
+            "data": user_data,
         }
-    except auth.EmailAlreadyExistsError:
-        raise HTTPException(status_code=400, detail="Email ini sudah terdaftar. Silakan lakukan Login.")
-    except auth.WeakPasswordError:
-        raise HTTPException(status_code=400, detail="Password terlalu lemah. Minimal terdiri dari 6 karakter.")
-    except (auth.InvalidEmailError, auth.InvalidArgumentError, ValueError) as e:
-        if created_user:
-            try:
-                auth.delete_user(created_user.uid)
-            except Exception:
-                pass
-        raise HTTPException(status_code=400, detail=f"Format input tidak valid: {str(e)}")
     except Exception as e:
-        if created_user:
-            try:
-                auth.delete_user(created_user.uid)
-            except Exception:
-                pass
-        raise HTTPException(status_code=500, detail=f"Gagal melakukan registrasi: {str(e)}")
+        raise HTTPException(
+            status_code=401,
+            detail=f"Autentikasi Google gagal atau token tidak valid: {str(e)}",
+        )
 
 
-# 2. LOGIN
-@app.post("/auth/login")
-def login_with_password(data: LoginWithPasswordModel):
+@app.post("/api/login")
+async def login_with_email(payload: EmailLoginRequest):
+    """Login Email & Password melalui Firebase Auth REST API dan mengembalikan id_token."""
     if not FIREBASE_API_KEY:
-        raise HTTPException(status_code=500, detail="FIREBASE_API_KEY belum diatur di file .env")
+        raise HTTPException(
+            status_code=500,
+            detail="FIREBASE_API_KEY belum diatur di environment server."
+        )
 
-    endpoint_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={FIREBASE_API_KEY}"
-    payload = {
-        "email": data.email.strip().lower(),
-        "password": data.password,
-        "returnSecureToken": True
-    }
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={FIREBASE_API_KEY}"
+    res = requests.post(
+        url,
+        json={
+            "email": payload.email,
+            "password": payload.password,
+            "returnSecureToken": True,
+        },
+        timeout=15,
+    )
+    result = res.json()
 
-    response = requests.post(endpoint_url, json=payload)
-    res_data = response.json()
-    
-    if response.status_code != 200:
-        error_msg = res_data.get("error", {}).get("message", "")
-        if "INVALID_EMAIL" in error_msg or "MISSING_PASSWORD" in error_msg:
-            raise HTTPException(status_code=400, detail="Format email atau password tidak valid.")
-        elif "EMAIL_NOT_FOUND" in error_msg or "INVALID_PASSWORD" in error_msg:
-            raise HTTPException(status_code=401, detail="Email atau password yang kamu masukkan salah.")
-        else:
-            raise HTTPException(status_code=400, detail="Gagal melakukan login. Periksa kembali input kamu.")
+    if not res.ok:
+        err_msg = result.get("error", {}).get("message", "Email atau password salah.")
+        raise HTTPException(status_code=401, detail=f"Login gagal: {err_msg}")
 
-    uid = res_data.get("localId")
-    custom_token = auth.create_custom_token(uid)
-    token_str = custom_token.decode("utf-8") if isinstance(custom_token, bytes) else custom_token
+    uid = result["localId"]
+    id_token = result["idToken"]
+    user_data = get_or_create_user_profile(
+        uid=uid,
+        email=payload.email,
+        name=payload.email.split("@")[0],
+        provider="password",
+    )
 
     return {
         "status": "success",
-        "message": "Login berhasil!",
-        "token": token_str,
-        "idToken": res_data.get("idToken"),
-        "refreshToken": res_data.get("refreshToken")
+        "user_id": uid,
+        "id_token": id_token,
+        "refresh_token": result.get("refreshToken", ""),
+        "data": user_data,
     }
 
 
-# 3. VERIFY OTP
-@app.post("/auth/verify-otp")
-def verify_otp(data: VerifyOTPModel):
-    email_clean = data.email.strip().lower()
-    doc_ref = db.collection("otp_requests").document(email_clean)
-    doc = doc_ref.get()
+@app.post("/api/register")
+async def register_with_email(payload: EmailRegisterRequest):
+    """Registrasi akun baru Email & Password serta membuat profil token harian."""
+    if not FIREBASE_API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="FIREBASE_API_KEY belum diatur di environment server."
+        )
 
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Email belum meminta kode OTP")
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FIREBASE_API_KEY}"
+    res = requests.post(
+        url,
+        json={
+            "email": payload.email,
+            "password": payload.password,
+            "returnSecureToken": True,
+        },
+        timeout=15,
+    )
+    result = res.json()
 
-    otp_data = doc.to_dict()
+    if not res.ok:
+        err_msg = result.get("error", {}).get("message", "Registrasi gagal.")
+        raise HTTPException(status_code=400, detail=f"Registrasi gagal: {err_msg}")
 
-    if otp_data.get("is_used"):
-        raise HTTPException(status_code=400, detail="Kode OTP sudah pernah digunakan")
-
-    expires_at = otp_data.get("expires_at")
-    now = datetime.now(timezone.utc)
-    
-    # Pengecekan aman untuk tipe datetime
-    if expires_at and isinstance(expires_at, datetime):
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if now > expires_at:
-            raise HTTPException(status_code=400, detail="Kode OTP telah kadaluwarsa")
-
-    if str(otp_data.get("otp_code")) != str(data.otp_code):
-        raise HTTPException(status_code=400, detail="Kode OTP salah")
-
-    # Tandai OTP terpakai
-    doc_ref.update({"is_used": True})
+    uid = result["localId"]
+    id_token = result["idToken"]
 
     try:
-        user = auth.get_user_by_email(email_clean)
-        # Update email_verified ke True di Firebase Auth
-        auth.update_user(user.uid, email_verified=True)
-        
-        custom_token = auth.create_custom_token(user.uid)
-        token_str = custom_token.decode("utf-8") if isinstance(custom_token, bytes) else custom_token
+        auth.update_user(uid, display_name=payload.name)
     except Exception:
-        token_str = None
+        pass
+
+    user_data = get_or_create_user_profile(
+        uid=uid,
+        email=payload.email,
+        name=payload.name,
+        provider="password",
+    )
 
     return {
         "status": "success",
-        "message": "Verifikasi OTP berhasil. Akun kamu telah aktif!",
-        "token": token_str
+        "user_id": uid,
+        "id_token": id_token,
+        "refresh_token": result.get("refreshToken", ""),
+        "data": user_data,
     }
 
 
-# 4. RESEND OTP
-@app.post("/auth/resend-otp")
-def resend_otp(data: ResendOTPModel):
-    email_clean = data.email.strip().lower()
+@app.post("/api/users/sync")
+async def sync_user_profile(
+    payload: SyncUserRequest,
+    authorization: Optional[str] = Header(None),
+):
+    """Sinkronisasi profil Firestore setelah login Firebase Client SDK di frontend."""
+    if authorization:
+        decoded = decode_bearer_token(authorization)
+        if decoded["uid"] != payload.user_id:
+            raise HTTPException(status_code=403, detail="User ID tidak cocok dengan token.")
 
-    # Validasi keberadaan user dan status verifikasi
-    try:
-        user = auth.get_user_by_email(email_clean)
-        if user.email_verified:
-            raise HTTPException(status_code=400, detail="Akun sudah terverifikasi.")
-    except auth.UserNotFoundError:
-        raise HTTPException(status_code=404, detail="Email tidak terdaftar.")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal memeriksa status akun: {str(e)}")
-
-    doc_ref = db.collection("otp_requests").document(email_clean)
-    doc = doc_ref.get()
-
-    if doc.exists:
-        otp_data = doc.to_dict()
-        last_created_at = otp_data.get("created_at")
-        
-        # Pengecekan aman tipe datetime (mencegah crash jika ada data float lama)
-        if last_created_at and isinstance(last_created_at, datetime):
-            if last_created_at.tzinfo is None:
-                last_created_at = last_created_at.replace(tzinfo=timezone.utc)
-            
-            now = datetime.now(timezone.utc)
-            time_elapsed = (now - last_created_at).total_seconds()
-            
-            if time_elapsed < 60:
-                remaining = int(60 - time_elapsed)
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Mohon tunggu {remaining} detik sebelum meminta kode OTP baru."
-                )
-
-    try:
-        generate_and_save_otp(email_clean)
-        return {
-            "status": "success",
-            "message": "Kode OTP baru berhasil dikirim ke email kamu."
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal mengirim ulang OTP: {str(e)}")
+    user_data = get_or_create_user_profile(
+        uid=payload.user_id,
+        email=payload.email,
+        name=payload.name,
+        provider="firebase_client",
+    )
+    return {"status": "success", "user_id": payload.user_id, "data": user_data}
 
 
-# 5. RESET PASSWORD (BUG 1 & BUG 2 FIX)
-@app.post("/auth/reset-password")
-def reset_password(data: ResetPasswordModel):
-    email_clean = data.email.strip().lower()
-    
-    try:
-        # Tangani email yang tidak terdaftar dengan 404 Not Found
-        auth.get_user_by_email(email_clean)
+@app.get("/api/me")
+async def get_current_user(authorization: Optional[str] = Header(None)):
+    """Cek status session token dan sisa kuota harian pengguna."""
+    decoded = decode_bearer_token(authorization)
+    uid = decoded["uid"]
+    email = decoded.get("email", "")
+    name = decoded.get("name", email.split("@")[0] if email else "User")
+    user_data = get_or_create_user_profile(uid, email, name, provider="firebase")
+    return {"status": "success", "user_id": uid, "data": user_data}
 
-        # Generate link resmi dari Firebase Auth
-        reset_link = auth.generate_password_reset_link(email_clean)
 
-        # Kirim link melalui email
-        send_reset_password_email(email_clean, reset_link)
+# Daftarkan router Home dan Upload
+from Home import router as home_router
+from Upload import router as upload_router
 
-        # Menghapus 'reset_link' dari payload JSON respons
-        return {
-            "status": "success",
-            "message": f"Link reset password berhasil dikirim ke email {email_clean}."
-        }
-    except auth.UserNotFoundError:
-        raise HTTPException(status_code=404, detail="Email tidak terdaftar di sistem.")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal memproses reset password: {str(e)}")
-
+app.include_router(home_router)
+app.include_router(upload_router)
 
 if __name__ == "__main__":
-    uvicorn.run("Login:app", host="127.0.0.1", port=8000, reload=True)
+    import uvicorn
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run("Login:app", host="0.0.0.0", port=port, reload=True)
