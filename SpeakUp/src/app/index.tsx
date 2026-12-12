@@ -16,8 +16,9 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '../constants/designSystem';
 import { SpeechStorage } from '../services/speechStorage';
+import { useGoogleLogin } from '../services/googleAuth';
 
-import { apiRequest, AuthStorage, extractUidFromJwt } from '../services/api';
+import { ApiService, AuthStorage, extractUidFromJwt } from '../services/api';
 
 export default function LoginScreen() {
   const router = useRouter();
@@ -27,6 +28,19 @@ export default function LoginScreen() {
   const [isLogin, setIsLogin] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+
+  const { triggerGoogleLogin, isGoogleLoading } = useGoogleLogin(
+    () => {
+      router.replace('/Homepage');
+    },
+    (msg) => {
+      Alert.alert('Google Login Failed', msg);
+    }
+  );
+
+  const handleGoogleAuth = () => {
+    triggerGoogleLogin();
+  };
 
   const isValidEmail = (emailText: string) => {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -53,99 +67,90 @@ export default function LoginScreen() {
 
     setIsLoading(true);
 
-    try{
-      
+    try {
       if (isLogin) {
+        // 2. Call ApiService.login (/api/login)
+        const res = await ApiService.login(cleanEmail, cleanPassword);
 
-        // 2. Call FastAPI /auth/login
-        const res = await apiRequest<{
-          status: string;
-          message: string;
-          token: string;
-          idToken: string;
-          refreshToken: string;
-        }>('/auth/login', {
-          method: 'POST',
-          body: JSON.stringify({
-            email: cleanEmail,
-            password: cleanPassword,
-          }),
-        });
-
-        const userId = extractUidFromJwt(res.token || res.idToken);
+        const tokenStr = res.token || res.idToken || '';
+        const userId =
+          res.user?.uid || res.user?.user_id || extractUidFromJwt(tokenStr);
         if (!userId) {
           throw new Error('Gagal mendapatkan User ID dari token.');
         }
+
+        const userName =
+          res.user?.name || cleanEmail.split('@')[0] || 'Speaker';
 
         // Save session for Home & Upload screens
         await AuthStorage.saveSession({
           userId,
           email: cleanEmail,
-          token: res.token,
-          idToken: res.idToken,
+          token: tokenStr,
+          idToken: res.idToken || tokenStr,
           refreshToken: res.refreshToken,
+          name: userName,
         });
 
-        // Sign In Flow
-        // Update or preserve user profile
-        const currentProfile = await SpeechStorage.getProfile();
-        await SpeechStorage.saveProfile({
-          ...currentProfile,
-          email: cleanEmail,
-        });
-
-        router.replace('/Homepage');
-
-      } 
-      else {
-
-        // 3. Call FastAPI /auth/register
-        const res = await apiRequest<{ status: string; message: string }>(
-          '/auth/register',
+        // Update or preserve per-user profile
+        const currentProfile = await SpeechStorage.getProfile(userId);
+        await SpeechStorage.saveProfile(
           {
-            method: 'POST',
-            body: JSON.stringify({
-              email: cleanEmail,
-              password: cleanPassword,
-            }),
-          }
+            ...currentProfile,
+            name: currentProfile.name || userName,
+            email: cleanEmail,
+          },
+          userId
         );
 
-        // Sign Up Flow - route to OTP verification
-        const currentProfile = await SpeechStorage.getProfile();
-        await SpeechStorage.saveProfile({
-          ...currentProfile,
-          name: fullName.trim(),
+        router.replace('/Homepage');
+      } else {
+        // 3. Call ApiService.register (/api/register)
+        const cleanName = fullName.trim();
+        await ApiService.register(cleanEmail, cleanPassword, cleanName);
+
+        // Auto-login immediately after successful registration
+        const loginRes = await ApiService.login(cleanEmail, cleanPassword);
+        const tokenStr = loginRes.token || loginRes.idToken || '';
+        const userId =
+          loginRes.user?.uid ||
+          loginRes.user?.user_id ||
+          extractUidFromJwt(tokenStr);
+
+        if (!userId) {
+          Alert.alert('Account Created', 'Akun berhasil dibuat! Silakan masuk.');
+          setIsLogin(true);
+          return;
+        }
+
+        await AuthStorage.saveSession({
+          userId,
           email: cleanEmail,
+          token: tokenStr,
+          idToken: loginRes.idToken || tokenStr,
+          refreshToken: loginRes.refreshToken,
+          name: cleanName,
         });
 
-        Alert.alert('OTP Sent', res.message);
+        const currentProfile = await SpeechStorage.getProfile(userId);
+        await SpeechStorage.saveProfile(
+          {
+            ...currentProfile,
+            name: cleanName,
+            email: cleanEmail,
+          },
+          userId
+        );
 
-        router.push({
-          pathname: '/otp',
-          params: { email: cleanEmail },
-        });
+        router.replace('/Homepage');
       }
-
-    }
-    catch (error: any){
+    } catch (error: any) {
       Alert.alert(isLogin ? 'Login Failed' : 'Registration Failed', error.message);
     }
     finally{
       setIsLoading(false);
     }
     
-  };
-
-  const handleGoogleAuth = async () => {
-    // Quick Demo Google SSO
-    const currentProfile = await SpeechStorage.getProfile();
-    await SpeechStorage.saveProfile({
-      ...currentProfile,
-      name: 'Alex Morgan',
-      email: 'alex.morgan@gmail.com',
-    });
-    router.replace('/Homepage');
   };
 
   return (
@@ -299,9 +304,20 @@ export default function LoginScreen() {
             </View>
 
             {/* Google SSO Button */}
-            <TouchableOpacity style={styles.googleButton} onPress={handleGoogleAuth} activeOpacity={0.85}>
-              <Ionicons name="logo-google" size={18} color="#DB4437" style={styles.googleIcon} />
-              <Text style={styles.googleButtonText}>Continue with Google</Text>
+            <TouchableOpacity
+              style={[styles.googleButton, isGoogleLoading && { opacity: 0.7 }]}
+              onPress={handleGoogleAuth}
+              disabled={isGoogleLoading}
+              activeOpacity={0.85}
+            >
+              {isGoogleLoading ? (
+                <ActivityIndicator size="small" color="#DB4437" />
+              ) : (
+                <>
+                  <Ionicons name="logo-google" size={18} color="#DB4437" style={styles.googleIcon} />
+                  <Text style={styles.googleButtonText}>Continue with Google</Text>
+                </>
+              )}
             </TouchableOpacity>
           </View>
 
