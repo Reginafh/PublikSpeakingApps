@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useAudioRecorder, AudioModule, RecordingPresets, setAudioModeAsync } from 'expo-audio';
+import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from 'expo-audio';
+import * as DocumentPicker from 'expo-document-picker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -9,20 +10,40 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AudioVisualizer } from '../components/AudioVisualizer';
 import { Colors } from '../constants/designSystem';
+import { ApiService, AuthStorage, LocalHistoryStorage } from '../services/api';
 import { GeminiService } from '../services/gemini';
-import { FillerWordOccurrence, SpeechStorage } from '../services/speechStorage';
+import { SpeechStorage } from '../services/speechStorage';
 
 export default function RecordingScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ scenario?: string }>();
+  const params = useLocalSearchParams<{
+    scenario?: string;
+    context?: string;
+    mode?: string;
+    pickedUri?: string;
+    pickedName?: string;
+    pickedMime?: string;
+  }>();
+
   const scenarioTitle = params.scenario || 'Elevator Pitch';
+  const initialContext = (['formal', 'business', 'non_formal', 'keynote'].includes(params.context || '')
+    ? params.context
+    : 'business') as 'formal' | 'business' | 'non_formal' | 'keynote';
+
+  const [eventContext, setEventContext] = useState<'formal' | 'business' | 'non_formal' | 'keynote'>(
+    initialContext
+  );
+
+  // Uploaded / picked audio file state
+  const [selectedFileUri, setSelectedFileUri] = useState<string | null>(params.pickedUri || null);
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(params.pickedName || null);
+  const [selectedFileMime, setSelectedFileMime] = useState<string>(params.pickedMime || 'audio/m4a');
 
   // Setup expo-audio recorder
   const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -31,14 +52,6 @@ export default function RecordingScreen() {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [secondsElapsed, setSecondsElapsed] = useState(0);
-  const [wpm, setWpm] = useState(135);
-  const [clarity] = useState(94);
-  const [fillerWords, setFillerWords] = useState<FillerWordOccurrence[]>([
-    { word: 'um', timestamp: '00:15' },
-  ]);
-  const [transcript, setTranscript] = useState(
-    "Good morning everyone. Today I'm presenting SpeakUp, our AI-powered speech coaching platform that delivers objective 0-100 grading. Um, with real-time feedback, anyone can master public speaking."
-  );
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [evaluationStatusText, setEvaluationStatusText] = useState('Evaluating delivery...');
 
@@ -59,7 +72,7 @@ export default function RecordingScreen() {
         if (!perm.granted) {
           Alert.alert(
             'Microphone Permission',
-            'Please allow microphone access in your device settings to enable speech analysis.'
+            'Please allow microphone access in your device settings to enable live speech analysis.'
           );
         }
         await setAudioModeAsync({
@@ -76,14 +89,7 @@ export default function RecordingScreen() {
   useEffect(() => {
     if (isRecording && !isPaused) {
       timerRef.current = setInterval(() => {
-        setSecondsElapsed((prev) => {
-          const next = prev + 1;
-          // Dynamically adjust simulated pacing around 130-145 wpm
-          if (next % 4 === 0) {
-            setWpm(130 + Math.floor(Math.sin(next) * 12));
-          }
-          return next;
-        });
+        setSecondsElapsed((prev) => prev + 1);
       }, 1000);
     } else {
       if (timerRef.current) clearInterval(timerRef.current);
@@ -94,15 +100,36 @@ export default function RecordingScreen() {
     };
   }, [isRecording, isPaused]);
 
+  // Pick audio file
+  const handlePickAudioFile = async () => {
+    try {
+      const res = await DocumentPicker.getDocumentAsync({
+        type: ['audio/*'],
+        copyToCacheDirectory: true,
+      });
+
+      if (!res.canceled && res.assets && res.assets.length > 0) {
+        const asset = res.assets[0];
+        setSelectedFileUri(asset.uri);
+        setSelectedFileName(asset.name);
+        setSelectedFileMime(asset.mimeType || 'audio/m4a');
+        Alert.alert('File Terpilih', `${asset.name} siap diunggah ke backend.`);
+      }
+    } catch (err: any) {
+      Alert.alert('File Picker Error', err.message);
+    }
+  };
+
   // Start recording
   const handleStart = async () => {
     try {
+      setSelectedFileUri(null);
+      setSelectedFileName(null);
       await audioRecorder.prepareToRecordAsync();
       audioRecorder.record();
       setIsRecording(true);
       setIsPaused(false);
     } catch {
-      // In web or simulator without hardware mic, still allow simulation
       setIsRecording(true);
       setIsPaused(false);
     }
@@ -123,46 +150,85 @@ export default function RecordingScreen() {
     }
   };
 
-  // Log a filler word quickly during practice
-  const handleAddFiller = (filler: string) => {
-    const mins = Math.floor(secondsElapsed / 60);
-    const secs = secondsElapsed % 60;
-    const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-    setFillerWords((prev) => [...prev, { word: filler, timestamp: timeStr }]);
-  };
-
-  // Toggle objective checkbox
   const toggleObjective = (id: string) => {
     setObjectives((prev) =>
       prev.map((obj) => (obj.id === id ? { ...obj, completed: !obj.completed } : obj))
     );
   };
 
-  // Finish Recording & run Gemini Evaluation
-  const handleFinish = async () => {
-    try {
-      if (audioRecorder) {
+  // Submit to Upload.py Backend (/api/upload)
+  const handleSubmitEvaluation = async () => {
+    let audioUriToSubmit = selectedFileUri;
+    let fileNameToSubmit = selectedFileName;
+    let mimeTypeToSubmit = selectedFileMime;
+    const isFileSource = !!selectedFileUri;
+
+    // If recording was active, stop it first
+    if (isRecording) {
+      try {
         await audioRecorder.stop();
-      }
-    } catch {}
+        audioUriToSubmit = audioRecorder.uri || null;
+        fileNameToSubmit = `recording_${Date.now()}.m4a`;
+        mimeTypeToSubmit = 'audio/m4a';
+      } catch {}
+      setIsRecording(false);
+    }
 
-    setIsRecording(false);
+    if (!audioUriToSubmit) {
+      return Alert.alert(
+        'Belum Ada Audio',
+        'Silakan rekam suara kamu terlebih dahulu atau pilih file audio dari perangkat.'
+      );
+    }
+
     setIsEvaluating(true);
-    setEvaluationStatusText('Gemini AI is analyzing your thesis, pacing & telemetry...');
+    setEvaluationStatusText('Mengunggah ke FastAPI & Menghubungkan ke Gemini 3.8...');
 
+    const session = await AuthStorage.getSession();
+    const userId = session?.userId;
+
+    // Check if Backend is available
+    if (userId) {
+      try {
+        setEvaluationStatusText('Gemini sedang menganalisis intonasi, pitch & filler words...');
+        const response = await ApiService.uploadAudio({
+          userId,
+          eventContext,
+          sourceType: isFileSource ? 'upload' : 'recording',
+          fileUri: audioUriToSubmit,
+          filename: fileNameToSubmit || 'recording.m4a',
+          mimeType: mimeTypeToSubmit,
+        });
+
+        await LocalHistoryStorage.saveHistoryItem(userId, {
+          ...response.data,
+          localAudioUri: audioUriToSubmit,
+        });
+
+        setIsEvaluating(false);
+        router.replace({
+          pathname: '/evaluation',
+          params: { historyId: response.history_id },
+        });
+        return;
+      } catch (backendError: any) {
+        console.warn('FastAPI backend error, falling back to local evaluation:', backendError.message);
+      }
+    }
+
+    // Fallback: local evaluation if server is offline or user not logged in
     try {
+      setEvaluationStatusText('Memproses evaluasi lokal...');
       const evaluation = await GeminiService.evaluateSpeech({
-        title: `${scenarioTitle} Session`,
+        title: `${scenarioTitle} (${eventContext})`,
         scenario: scenarioTitle,
-        transcript: transcript.trim() || 'Recorded speech practice session with SpeakUp AI coach.',
-        durationSeconds: Math.max(secondsElapsed, 45),
-        detectedFillers: fillerWords,
-        audioUri: audioRecorder.uri || undefined,
+        transcript: 'Recorded speech practice session.',
+        durationSeconds: Math.max(secondsElapsed, 10),
+        detectedFillers: [],
+        audioUri: audioUriToSubmit,
       });
 
-      // Save evaluation to local storage
-      await SpeechStorage.saveSpeech(evaluation);
-
+      await SpeechStorage.saveSpeech(evaluation, userId);
       setIsEvaluating(false);
       router.replace({
         pathname: '/evaluation',
@@ -170,11 +236,10 @@ export default function RecordingScreen() {
       });
     } catch {
       setIsEvaluating(false);
-      Alert.alert('Evaluation Error', 'Failed to generate speech analysis. Please try again.');
+      Alert.alert('Evaluation Error', 'Gagal memproses evaluasi suara. Silakan coba lagi.');
     }
   };
 
-  // Format timer
   const formatTime = (secs: number) => {
     const m = Math.floor(secs / 60);
     const s = secs % 60;
@@ -182,6 +247,13 @@ export default function RecordingScreen() {
   };
 
   const completedObjectivesCount = objectives.filter((o) => o.completed).length;
+
+  const contextOptions: { id: 'formal' | 'business' | 'non_formal' | 'keynote'; label: string; desc: string }[] = [
+    { id: 'formal', label: 'Formal', desc: 'Sidang skripsi, seminar, pidato resmi' },
+    { id: 'business', label: 'Business', desc: 'Pitching startup, presentasi klien, meeting' },
+    { id: 'non_formal', label: 'Non-Formal', desc: 'Podcast, sharing santai, storytelling' },
+    { id: 'keynote', label: 'Keynote', desc: 'Pidato panggung utama, konferensi akbar' },
+  ];
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -192,14 +264,10 @@ export default function RecordingScreen() {
             style={styles.backButton}
             onPress={() => {
               if (isRecording) {
-                Alert.alert(
-                  'Exit Practice?',
-                  'Your current recording session will be discarded.',
-                  [
-                    { text: 'Cancel', style: 'cancel' },
-                    { text: 'Exit', style: 'destructive', onPress: () => router.back() },
-                  ]
-                );
+                Alert.alert('Exit Practice?', 'Sesi rekaman yang sedang berjalan akan dibatalkan.', [
+                  { text: 'Batal', style: 'cancel' },
+                  { text: 'Keluar', style: 'destructive', onPress: () => router.back() },
+                ]);
               } else {
                 router.back();
               }
@@ -213,16 +281,36 @@ export default function RecordingScreen() {
               <View
                 style={[
                   styles.liveDot,
-                  { backgroundColor: isRecording && !isPaused ? Colors.tertiaryContainer : Colors.outline },
+                  {
+                    backgroundColor:
+                      isRecording && !isPaused
+                        ? Colors.tertiaryContainer
+                        : selectedFileUri
+                        ? Colors.secondary
+                        : Colors.outline,
+                  },
                 ]}
               />
               <Text
                 style={[
                   styles.liveLabel,
-                  { color: isRecording && !isPaused ? Colors.tertiary : Colors.onSurfaceVariant },
+                  {
+                    color:
+                      isRecording && !isPaused
+                        ? Colors.tertiary
+                        : selectedFileUri
+                        ? Colors.secondary
+                        : Colors.onSurfaceVariant,
+                  },
                 ]}
               >
-                {isRecording ? (isPaused ? 'PAUSED' : 'LIVE RECORDING') : 'READY TO RECORD'}
+                {selectedFileUri
+                  ? 'FILE AUDIO TERPILIH'
+                  : isRecording
+                  ? isPaused
+                    ? 'PAUSED'
+                    : 'LIVE RECORDING'
+                  : 'READY TO RECORD / UPLOAD'}
               </Text>
             </View>
             <Text style={styles.sessionTitle} numberOfLines={1}>
@@ -234,79 +322,56 @@ export default function RecordingScreen() {
           <View style={styles.timerPill}>
             <Ionicons name="timer-outline" size={15} color={Colors.primary} />
             <Text style={styles.timerText}>{formatTime(secondsElapsed)}</Text>
-            <Text style={styles.targetLimitText}>/ 2m</Text>
+            <Text style={styles.targetLimitText}>/ 5m</Text>
           </View>
         </View>
 
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          {/* Live Telemetry HUD (Pacing & Fillers) */}
-          <View style={styles.hudGrid}>
-            {/* Pacing Indicator Card */}
-            <View style={styles.hudCard}>
-              <View style={styles.hudCardTop}>
-                <View style={styles.hudIconTitleRow}>
-                  <Ionicons name="speedometer-outline" size={16} color={Colors.secondary} />
-                  <Text style={styles.hudCardLabel}>Speaking Pace</Text>
-                </View>
-                <View style={styles.statusBadgeOptimal}>
-                  <Text style={styles.statusBadgeText}>
-                    {wpm >= 125 && wpm <= 165 ? 'OPTIMAL' : wpm < 125 ? 'SLOW' : 'FAST'}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.hudMetricRow}>
-                <Text style={styles.hudMetricValue}>{wpm}</Text>
-                <Text style={styles.hudMetricUnit}>wpm</Text>
-              </View>
-
-              <View style={styles.progressBarBg}>
-                <View
-                  style={[
-                    styles.progressBarFill,
-                    {
-                      width: `${Math.min(100, Math.max(10, (wpm / 180) * 100))}%`,
-                      backgroundColor: Colors.secondary,
-                    },
-                  ]}
-                />
-              </View>
-            </View>
-
-            {/* Filler Word Tracker Card */}
-            <View style={styles.hudCard}>
-              <View style={styles.hudCardTop}>
-                <View style={styles.hudIconTitleRow}>
-                  <Ionicons name="pulse" size={16} color={Colors.tertiary} />
-                  <Text style={styles.hudCardLabel}>Filler Words</Text>
-                </View>
-                {fillerWords.length > 0 && (
-                  <View style={styles.statusBadgeAlert}>
-                    <Text style={styles.statusBadgeAlertText}>ALERT</Text>
-                  </View>
-                )}
-              </View>
-
-              <View style={styles.hudMetricRow}>
-                <Text style={[styles.hudMetricValue, { color: Colors.tertiary }]}>
-                  {fillerWords.length}
-                </Text>
-                <Text style={[styles.hudMetricUnit, { color: Colors.tertiary }]}>
-                  detected
-                </Text>
-              </View>
-
-              <View style={styles.fillerChipsRow}>
-                {fillerWords.slice(-2).map((fw, idx) => (
-                  <View key={idx} style={styles.fillerPill}>
-                    <Text style={styles.fillerPillText}>
-                      {`${fw.timestamp} "${fw.word}"`}
+          {/* Event Context Selector (Upload.py event_context) */}
+          <View style={styles.contextCard}>
+            <Text style={styles.cardHeaderTitle}>Konteks Evaluasi AI (Upload.py):</Text>
+            <View style={styles.contextGrid}>
+              {contextOptions.map((ctx) => {
+                const isActive = eventContext === ctx.id;
+                return (
+                  <TouchableOpacity
+                    key={ctx.id}
+                    style={[styles.contextOption, isActive && styles.contextOptionActive]}
+                    onPress={() => setEventContext(ctx.id)}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={[styles.contextLabel, isActive && styles.contextLabelActive]}>
+                      {ctx.label}
                     </Text>
-                  </View>
-                ))}
-              </View>
+                    <Text
+                      style={[styles.contextDesc, isActive && styles.contextDescActive]}
+                      numberOfLines={1}
+                    >
+                      {ctx.desc}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
             </View>
           </View>
+
+          {/* Picked File Banner if selected */}
+          {selectedFileUri && (
+            <View style={styles.selectedFileCard}>
+              <View style={styles.fileIconBox}>
+                <Ionicons name="musical-notes" size={20} color={Colors.primary} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.selectedFileName} numberOfLines={1}>
+                  {selectedFileName || 'File Audio'}
+                </Text>
+                <Text style={styles.selectedFileHint}>Format didukung: MP3, M4A, WAV, AAC (maks 5m)</Text>
+              </View>
+              <TouchableOpacity onPress={() => setSelectedFileUri(null)}>
+                <Ionicons name="close-circle" size={20} color={Colors.outline} />
+              </TouchableOpacity>
+            </View>
+          )}
 
           {/* Acoustic Waveform & Amplitude Telemetry */}
           <View style={styles.waveformCard}>
@@ -315,58 +380,10 @@ export default function RecordingScreen() {
                 <View style={styles.pulseDot} />
                 <Text style={styles.waveformTitle}>Live Acoustic Amplitude</Text>
               </View>
-              <View style={styles.clarityPill}>
-                <Ionicons name="volume-high" size={13} color={Colors.secondary} />
-                <Text style={styles.clarityText}>Clarity: {clarity}%</Text>
-              </View>
             </View>
 
             {/* Dynamic Animated Bars */}
             <AudioVisualizer isRecording={isRecording && !isPaused} height={80} barCount={26} />
-
-            {/* Realtime Stream Excerpt */}
-            <View style={styles.transcriptTeaser}>
-              <Ionicons name="hardware-chip-outline" size={16} color={Colors.primary} style={{ marginTop: 2 }} />
-              <Text style={styles.transcriptTeaserText} numberOfLines={2}>
-                {`"${transcript.slice(-120)}"`}
-              </Text>
-            </View>
-          </View>
-
-          {/* Speech Transcript & Teleprompter Editor */}
-          <View style={styles.transcriptCard}>
-            <View style={styles.transcriptCardHeader}>
-              <View style={styles.iconTitleRow}>
-                <Ionicons name="chatbubbles-outline" size={18} color={Colors.primary} />
-                <Text style={styles.cardHeaderTitle}>Live Speech Transcript</Text>
-              </View>
-              <Text style={styles.transcriptWordCount}>
-                {transcript.trim().split(/\s+/).filter(Boolean).length} words
-              </Text>
-            </View>
-
-            <TextInput
-              style={styles.transcriptInput}
-              multiline
-              value={transcript}
-              onChangeText={setTranscript}
-              placeholder="Speak aloud or adjust your speech draft here..."
-              placeholderTextColor={Colors.outline}
-            />
-
-            {/* Quick Filler Detection Buttons for Live Testing */}
-            <View style={styles.quickFillersRow}>
-              <Text style={styles.quickFillerHint}>Tap to simulate filler:</Text>
-              {['um', 'uh', 'like', 'you know'].map((word) => (
-                <TouchableOpacity
-                  key={word}
-                  style={styles.quickFillerBtn}
-                  onPress={() => handleAddFiller(word)}
-                >
-                  <Text style={styles.quickFillerBtnText}>+{word}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
           </View>
 
           {/* Key Objectives Checklist */}
@@ -395,10 +412,7 @@ export default function RecordingScreen() {
                     color={obj.completed ? Colors.secondary : Colors.outline}
                   />
                   <Text
-                    style={[
-                      styles.objectiveTitle,
-                      obj.completed && styles.objectiveTitleCompleted,
-                    ]}
+                    style={[styles.objectiveTitle, obj.completed && styles.objectiveTitleCompleted]}
                   >
                     {obj.title}
                   </Text>
@@ -408,37 +422,66 @@ export default function RecordingScreen() {
           </View>
         </ScrollView>
 
-        {/* Bottom Recording Control Dock */}
+        {/* Bottom Recording & Upload Control Dock */}
         <View style={styles.bottomDock}>
-          {!isRecording ? (
-            <TouchableOpacity style={styles.recordStartButton} onPress={handleStart} activeOpacity={0.85}>
-              <Ionicons name="mic" size={24} color="#FFFFFF" />
-              <Text style={styles.recordStartText}>Start Recording Speech</Text>
-            </TouchableOpacity>
-          ) : (
+          {!isRecording && !selectedFileUri ? (
+            <View style={styles.dockDualRow}>
+              <TouchableOpacity
+                style={styles.recordStartButton}
+                onPress={handleStart}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="mic" size={22} color="#FFFFFF" />
+                <Text style={styles.recordStartText}>Rekam Suara</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.uploadFileBtn}
+                onPress={handlePickAudioFile}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="cloud-upload-outline" size={20} color={Colors.primary} />
+                <Text style={styles.uploadFileBtnText}>Pilih File</Text>
+              </TouchableOpacity>
+            </View>
+          ) : isRecording ? (
             <View style={styles.activeDockRow}>
-              {/* Pause / Resume Button */}
               <TouchableOpacity
                 style={styles.dockSecondaryBtn}
                 onPress={handleTogglePause}
                 activeOpacity={0.85}
               >
-                <Ionicons
-                  name={isPaused ? 'play' : 'pause'}
-                  size={20}
-                  color={Colors.primary}
-                />
+                <Ionicons name={isPaused ? 'play' : 'pause'} size={20} color={Colors.primary} />
                 <Text style={styles.dockSecondaryText}>{isPaused ? 'Resume' : 'Pause'}</Text>
               </TouchableOpacity>
 
-              {/* Finish & Evaluate Button */}
               <TouchableOpacity
                 style={styles.dockPrimaryBtn}
-                onPress={handleFinish}
+                onPress={handleSubmitEvaluation}
                 activeOpacity={0.85}
               >
                 <Ionicons name="sparkles" size={20} color="#FFFFFF" />
-                <Text style={styles.dockPrimaryText}>Evaluate with Gemini</Text>
+                <Text style={styles.dockPrimaryText}>Kirim &amp; Evaluasi (1 Token)</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.activeDockRow}>
+              <TouchableOpacity
+                style={styles.dockSecondaryBtn}
+                onPress={handlePickAudioFile}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="swap-horizontal" size={18} color={Colors.primary} />
+                <Text style={styles.dockSecondaryText}>Ganti File</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.dockPrimaryBtn}
+                onPress={handleSubmitEvaluation}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="sparkles" size={20} color="#FFFFFF" />
+                <Text style={styles.dockPrimaryText}>Unggah &amp; Evaluasi AI</Text>
               </TouchableOpacity>
             </View>
           )}
@@ -449,11 +492,11 @@ export default function RecordingScreen() {
           <View style={styles.modalBackdrop}>
             <View style={styles.evaluatingCard}>
               <ActivityIndicator size="large" color={Colors.primary} />
-              <Text style={styles.evaluatingTitle}>Gemini AI Evaluation</Text>
+              <Text style={styles.evaluatingTitle}>Backend &amp; Gemini 3.8 AI</Text>
               <Text style={styles.evaluatingSubtitle}>{evaluationStatusText}</Text>
               <View style={styles.evaluatingPill}>
                 <Ionicons name="sparkles" size={14} color={Colors.primary} />
-                <Text style={styles.evaluatingPillText}>Grading Objective 0-100</Text>
+                <Text style={styles.evaluatingPillText}>Pitch Telemetry &amp; Verbatim STT</Text>
               </View>
             </View>
           </View>
@@ -532,6 +575,78 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 14,
     paddingBottom: 110,
+  },
+  contextCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: Colors.surfaceContainerHigh,
+    marginBottom: 12,
+  },
+  contextGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 8,
+  },
+  contextOption: {
+    flexBasis: '48%',
+    flexGrow: 1,
+    padding: 8,
+    borderRadius: 10,
+    backgroundColor: Colors.surfaceContainerLow,
+    borderWidth: 1,
+    borderColor: Colors.surfaceContainerHigh,
+  },
+  contextOptionActive: {
+    backgroundColor: Colors.primaryFixed,
+    borderColor: Colors.primary,
+  },
+  contextLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: Colors.onSurface,
+  },
+  contextLabelActive: {
+    color: Colors.primary,
+  },
+  contextDesc: {
+    fontSize: 10,
+    color: Colors.onSurfaceVariant,
+    marginTop: 2,
+  },
+  contextDescActive: {
+    color: Colors.onPrimaryFixedVariant,
+  },
+  selectedFileCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: Colors.secondaryContainer,
+    gap: 10,
+    marginBottom: 12,
+  },
+  fileIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 8,
+    backgroundColor: Colors.secondaryFixed,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selectedFileName: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.onSurface,
+  },
+  selectedFileHint: {
+    fontSize: 10,
+    color: Colors.onSurfaceVariant,
+    marginTop: 1,
   },
   hudGrid: {
     flexDirection: 'row',
@@ -719,7 +834,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   cardHeaderTitle: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '700',
     color: Colors.onSurface,
   },
@@ -819,7 +934,12 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 8,
   },
+  dockDualRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   recordStartButton: {
+    flex: 3,
     backgroundColor: Colors.primary,
     height: 52,
     borderRadius: 12,
@@ -836,6 +956,23 @@ const styles = StyleSheet.create({
   recordStartText: {
     color: '#FFFFFF',
     fontSize: 15,
+    fontWeight: '700',
+  },
+  uploadFileBtn: {
+    flex: 2,
+    backgroundColor: Colors.surfaceContainer,
+    height: 52,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderColor: Colors.outlineVariant,
+  },
+  uploadFileBtnText: {
+    color: Colors.primary,
+    fontSize: 14,
     fontWeight: '700',
   },
   activeDockRow: {
@@ -874,7 +1011,7 @@ const styles = StyleSheet.create({
   },
   dockPrimaryText: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '700',
   },
   modalBackdrop: {
