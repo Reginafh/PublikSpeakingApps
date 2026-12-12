@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -16,45 +18,116 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BottomNavBar } from '../components/BottomNavBar';
 import { Colors } from '../constants/designSystem';
+import {
+  ApiService,
+  AuthSession,
+  AuthStorage,
+  LocalHistoryStorage,
+} from '../services/api';
 import { SpeechStorage, UserProfile } from '../services/speechStorage';
-import { AuthStorage } from '../services/api';
 
 export default function SettingsScreen() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [apiKey, setApiKey] = useState('');
+  const [session, setSession] = useState<AuthSession | null>(null);
+
+  // Profile fields
+  const [displayName, setDisplayName] = useState('');
+  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
+
+  // Recording Preferences
   const [liveTelemetryEnabled, setLiveTelemetryEnabled] = useState(true);
-  const [hapticFeedback, setHapticFeedback] = useState(true);
-  const [isSavingKey, setIsSavingKey] = useState(false);
 
   useEffect(() => {
     (async () => {
-      const prof = await SpeechStorage.getProfile();
+      const sess = await AuthStorage.getSession();
+      setSession(sess);
+
+      const prof = await SpeechStorage.getProfile(sess?.userId);
+      // Compute overall average score from local user history if available
+      if (sess?.userId) {
+        const localHistory = await LocalHistoryStorage.getHistory(sess.userId);
+        if (localHistory.length > 0) {
+          const scores = localHistory
+            .map((h) => {
+              const m = (h.speech_review || '').match(/(?:Skor|Score|Nilai)[^\d]*(\d{1,3})/i);
+              return m ? Math.min(100, Math.max(0, parseInt(m[1], 10))) : null;
+            })
+            .filter((s): s is number => s !== null);
+          if (scores.length > 0) {
+            prof.overallScore = Math.round(
+              scores.reduce((a, b) => a + b, 0) / scores.length
+            );
+          }
+        }
+      }
+
       setProfile(prof);
-      const savedKey = await SpeechStorage.getApiKey();
-      if (savedKey) setApiKey(savedKey);
+      const resolvedName =
+        sess?.name || prof.name || (sess?.email ? sess.email.split('@')[0] : 'Speaker');
+      setDisplayName(resolvedName);
     })();
   }, []);
 
-  const handleSaveApiKey = async () => {
-    setIsSavingKey(true);
-    await SpeechStorage.saveApiKey(apiKey.trim());
-    setIsSavingKey(false);
-    Alert.alert('Saved', 'Gemini API key has been securely saved.');
+  const handleSaveProfileSettings = async () => {
+    if (!displayName.trim()) {
+      return Alert.alert('Nama Kosong', 'Nama profil tidak boleh kosong.');
+    }
+
+    setIsUpdatingProfile(true);
+    try {
+      const cleanName = displayName.trim();
+      const uid = session?.userId;
+
+      // 1. Update per-user local storage
+      const currentProfile = await SpeechStorage.getProfile(uid);
+      const updatedProfile = {
+        ...currentProfile,
+        name: cleanName,
+        email: session?.email || currentProfile.email,
+      };
+      await SpeechStorage.saveProfile(updatedProfile, uid);
+      setProfile(updatedProfile);
+
+      // 2. If logged in, sync with Home.py /api/profile/settings
+      if (uid) {
+        await ApiService.updateProfileSettings({
+          userId: uid,
+          name: cleanName,
+          notifications_enabled: notificationsEnabled,
+          theme: 'light',
+        });
+        await AuthStorage.saveSession({
+          ...session,
+          name: cleanName,
+        });
+      }
+
+      Alert.alert('Profil Diperbarui', 'Pengaturan profil berhasil disimpan.');
+    } catch (err: any) {
+      Alert.alert('Gagal Memperbarui Profil', err.message);
+    } finally {
+      setIsUpdatingProfile(false);
+    }
   };
 
   const handleResetData = () => {
     Alert.alert(
-      'Reset All Speeches?',
-      'This will reset your practice history and streaks back to initial demo data.',
+      'Hapus Riwayat Lokal?',
+      'Semua riwayat latihan yang tersimpan di perangkat ini untuk akun kamu akan dihapus.',
       [
-        { text: 'Cancel', style: 'cancel' },
+        { text: 'Batal', style: 'cancel' },
         {
-          text: 'Reset',
+          text: 'Hapus',
           style: 'destructive',
           onPress: async () => {
-            await SpeechStorage.clearAll();
-            Alert.alert('Reset Complete', 'Storage refreshed.', [
+            await SpeechStorage.clearAll(session?.userId);
+            if (session?.userId) {
+              await AsyncStorage.removeItem(`@speakup_user_history_${session.userId}`);
+              await AsyncStorage.removeItem(`@speakup_deleted_history_${session.userId}`);
+            }
+            Alert.alert('Berhasil', 'Riwayat lokal akun telah dibersihkan.', [
               { text: 'OK', onPress: () => router.replace('/Homepage') },
             ]);
           },
@@ -64,14 +137,15 @@ export default function SettingsScreen() {
   };
 
   const handleSignOut = () => {
-    Alert.alert('Sign Out', 'Are you sure you want to log out of SpeakUp?', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Sign Out', 
-        style: 'destructive', 
+    Alert.alert('Sign Out', 'Apakah kamu yakin ingin keluar dari akun SpeakUp?', [
+      { text: 'Batal', style: 'cancel' },
+      {
+        text: 'Sign Out',
+        style: 'destructive',
         onPress: async () => {
-          await AuthStorage.clearSession(); 
-          router.replace('/')
-        } 
+          await AuthStorage.clearSession();
+          router.replace('/');
+        },
       },
     ]);
   };
@@ -84,7 +158,7 @@ export default function SettingsScreen() {
           <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
             <Ionicons name="arrow-back" size={22} color={Colors.onSurface} />
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>Settings & AI Engine</Text>
+          <Text style={styles.headerTitle}>Settings</Text>
           <View style={{ width: 32 }} />
         </View>
 
@@ -97,72 +171,76 @@ export default function SettingsScreen() {
             <View style={styles.profileCard}>
               <View style={styles.avatarLarge}>
                 <Text style={styles.avatarText}>
-                  {profile?.name ? profile.name.charAt(0) : 'A'}
+                  {displayName ? displayName.charAt(0).toUpperCase() : 'S'}
                 </Text>
               </View>
               <View style={styles.profileInfo}>
-                <Text style={styles.profileName}>{profile?.name || 'Alex Morgan'}</Text>
+                <Text style={styles.profileName}>{displayName || 'Speaker'}</Text>
                 <Text style={styles.profileEmail}>
-                  {profile?.email || 'alex.morgan@example.com'}
+                  {session?.email || profile?.email || ''}
                 </Text>
                 <View style={styles.streakRow}>
-                  <Text style={styles.streakTag}>🔥 {profile?.streakDays ?? 5} Day Streak</Text>
-                  <Text style={styles.scoreTag}>Score: {profile?.overallScore ?? 84}/100</Text>
+                  <Text style={styles.scoreTag}>
+                    Avg Score: {profile?.overallScore ? `${profile.overallScore}/100` : '--/100'}
+                  </Text>
                 </View>
               </View>
             </View>
 
-            {/* Gemini AI API Configuration */}
+            {/* PROFILE & NOTIFICATIONS */}
             <View style={styles.card}>
-              <View style={styles.cardTitleRow}>
-                <View style={styles.aiIconBox}>
-                  <Ionicons name="sparkles" size={16} color={Colors.primary} />
-                </View>
-                <Text style={styles.cardTitle}>Gemini AI Integration</Text>
-              </View>
+              <Text style={styles.cardTitle}>Profil &amp; Notifikasi</Text>
 
-              <Text style={styles.cardDescription}>
-                SpeakUp uses Google Gemini 2.5 Flash / 1.5 Flash to grade your speeches and generate constructive coaching advice.
-              </Text>
-
-              <Text style={styles.inputLabel}>Custom Gemini API Key (Optional)</Text>
-              <View style={styles.apiKeyInputBox}>
-                <Ionicons name="key-outline" size={18} color={Colors.outline} style={{ marginRight: 8 }} />
+              <Text style={[styles.inputLabel, { marginTop: 10 }]}>Nama Tampilan</Text>
+              <View style={styles.inputBox}>
+                <Ionicons name="person-outline" size={18} color={Colors.outline} style={{ marginRight: 8 }} />
                 <TextInput
-                  style={styles.apiKeyInput}
-                  placeholder="AIzaSy..."
+                  style={styles.textInput}
+                  placeholder="Nama kamu"
                   placeholderTextColor={Colors.outline}
-                  value={apiKey}
-                  onChangeText={setApiKey}
-                  secureTextEntry
-                  autoCapitalize="none"
+                  value={displayName}
+                  onChangeText={setDisplayName}
                 />
               </View>
 
-              <Text style={styles.apiHelpText}>
-                *If empty, SpeakUp&apos;s built-in intelligent evaluation engine runs locally with full 0-100 objective telemetry.
-              </Text>
+              <View style={styles.preferenceRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.prefTitle}>Notifikasi Latihan</Text>
+                  <Text style={styles.prefDesc}>Pengingat latihan dan info promo token</Text>
+                </View>
+                <Switch
+                  value={notificationsEnabled}
+                  onValueChange={setNotificationsEnabled}
+                  trackColor={{ false: Colors.surfaceContainer, true: Colors.primaryContainer }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
 
               <TouchableOpacity
                 style={styles.saveKeyBtn}
-                onPress={handleSaveApiKey}
+                onPress={handleSaveProfileSettings}
+                disabled={isUpdatingProfile}
                 activeOpacity={0.85}
               >
-                <Ionicons name="save-outline" size={16} color="#FFFFFF" />
-                <Text style={styles.saveKeyBtnText}>
-                  {isSavingKey ? 'Saving...' : 'Save API Key'}
-                </Text>
+                {isUpdatingProfile ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Ionicons name="checkmark-circle-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.saveKeyBtnText}>Simpan Profil</Text>
+                  </>
+                )}
               </TouchableOpacity>
             </View>
 
-            {/* Preferences */}
+            {/* PRACTICE PREFERENCES */}
             <View style={styles.card}>
-              <Text style={styles.cardTitle}>Practice Preferences</Text>
+              <Text style={styles.cardTitle}>Preferensi Rekaman</Text>
 
               <View style={styles.preferenceRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.prefTitle}>Live Acoustic Waveform</Text>
-                  <Text style={styles.prefDesc}>Display animated telemetry bars during recording</Text>
+                  <Text style={styles.prefDesc}>Tampilkan visualisasi gelombang suara saat merekam</Text>
                 </View>
                 <Switch
                   value={liveTelemetryEnabled}
@@ -171,30 +249,15 @@ export default function SettingsScreen() {
                   thumbColor="#FFFFFF"
                 />
               </View>
-
-              <View style={styles.preferenceDivider} />
-
-              <View style={styles.preferenceRow}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.prefTitle}>Optimal Pacing Guidance</Text>
-                  <Text style={styles.prefDesc}>Alert when WPM exceeds 165 or drops below 110</Text>
-                </View>
-                <Switch
-                  value={hapticFeedback}
-                  onValueChange={setHapticFeedback}
-                  trackColor={{ false: Colors.surfaceContainer, true: Colors.primaryContainer }}
-                  thumbColor="#FFFFFF"
-                />
-              </View>
             </View>
 
-            {/* Account Actions */}
+            {/* ACCOUNT & DATA */}
             <View style={styles.card}>
-              <Text style={styles.cardTitle}>Data & Account</Text>
+              <Text style={styles.cardTitle}>Data &amp; Akun</Text>
 
               <TouchableOpacity style={styles.actionRow} onPress={handleResetData}>
-                <Ionicons name="refresh-circle-outline" size={20} color={Colors.onSurfaceVariant} />
-                <Text style={styles.actionRowText}>Reset Practice History to Demo</Text>
+                <Ionicons name="trash-outline" size={20} color={Colors.onSurfaceVariant} />
+                <Text style={styles.actionRowText}>Hapus Riwayat Lokal Akun</Text>
                 <Ionicons name="chevron-forward" size={16} color={Colors.outline} />
               </TouchableOpacity>
 
@@ -202,12 +265,14 @@ export default function SettingsScreen() {
 
               <TouchableOpacity style={styles.actionRow} onPress={handleSignOut}>
                 <Ionicons name="log-out-outline" size={20} color={Colors.error} />
-                <Text style={[styles.actionRowText, { color: Colors.error }]}>Log Out</Text>
+                <Text style={[styles.actionRowText, { color: Colors.error }]}>Keluar (Sign Out)</Text>
                 <Ionicons name="chevron-forward" size={16} color={Colors.outline} />
               </TouchableOpacity>
             </View>
 
-            <Text style={styles.versionFooter}>SpeakUp Vocal Intelligence • Version 1.0.0</Text>
+            <Text style={styles.versionFooter}>
+              SpeakUp Vocal Intelligence
+            </Text>
           </ScrollView>
         </KeyboardAvoidingView>
 
@@ -247,144 +312,103 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingHorizontal: 20,
     paddingTop: 16,
-    paddingBottom: 96,
+    paddingBottom: 110,
+    gap: 16,
   },
   profileCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    padding: 18,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 16,
     borderWidth: 1,
     borderColor: Colors.surfaceContainerHigh,
-    marginBottom: 16,
-    shadowColor: Colors.primary,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04,
-    shadowRadius: 6,
-    elevation: 2,
   },
   avatarLarge: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: Colors.primaryFixed,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: Colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 14,
-    borderWidth: 2,
-    borderColor: Colors.primary,
+    marginRight: 16,
   },
   avatarText: {
+    color: '#FFFFFF',
     fontSize: 22,
     fontWeight: '800',
-    color: Colors.primary,
   },
   profileInfo: {
     flex: 1,
   },
   profileName: {
-    fontSize: 16,
-    fontWeight: '700',
+    fontSize: 18,
+    fontWeight: '800',
     color: Colors.onSurface,
   },
   profileEmail: {
-    fontSize: 12,
+    fontSize: 13,
     color: Colors.onSurfaceVariant,
-    marginTop: 1,
+    marginTop: 2,
   },
   streakRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     gap: 8,
-    marginTop: 6,
-  },
-  streakTag: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: Colors.onTertiaryFixed,
-    backgroundColor: Colors.tertiaryFixed,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 9999,
+    marginTop: 8,
   },
   scoreTag: {
     fontSize: 11,
     fontWeight: '700',
-    color: Colors.onSecondaryContainer,
-    backgroundColor: Colors.secondaryFixed,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 9999,
+    color: Colors.primary,
+    backgroundColor: Colors.surfaceContainerLow,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
   },
   card: {
     backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 16,
+    borderRadius: 18,
+    padding: 18,
     borderWidth: 1,
     borderColor: Colors.surfaceContainerHigh,
-    marginBottom: 16,
-  },
-  cardTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 8,
-  },
-  aiIconBox: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    backgroundColor: Colors.primaryFixed,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   cardTitle: {
     fontSize: 15,
-    fontWeight: '700',
+    fontWeight: '800',
     color: Colors.onSurface,
-  },
-  cardDescription: {
-    fontSize: 12,
-    color: Colors.onSurfaceVariant,
-    lineHeight: 18,
-    marginBottom: 12,
   },
   inputLabel: {
     fontSize: 12,
-    fontWeight: '600',
-    color: Colors.onSurfaceVariant,
+    fontWeight: '700',
+    color: Colors.onSurface,
     marginBottom: 6,
   },
-  apiKeyInputBox: {
+  inputBox: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: Colors.surfaceContainerLow,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
     borderWidth: 1,
-    borderColor: Colors.outlineVariant,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    height: 46,
+    borderColor: Colors.surfaceContainer,
+    marginBottom: 12,
   },
-  apiKeyInput: {
+  textInput: {
     flex: 1,
-    fontSize: 13,
+    fontSize: 14,
     color: Colors.onSurface,
   },
-  apiHelpText: {
-    fontSize: 11,
-    color: Colors.outline,
-    marginTop: 6,
-    lineHeight: 16,
-  },
   saveKeyBtn: {
-    marginTop: 12,
-    backgroundColor: Colors.primary,
-    borderRadius: 10,
-    height: 42,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    backgroundColor: Colors.primary,
+    borderRadius: 12,
+    paddingVertical: 12,
+    gap: 8,
+    marginTop: 10,
   },
   saveKeyBtnText: {
     color: '#FFFFFF',
@@ -395,32 +419,33 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 10,
+    paddingVertical: 8,
   },
   prefTitle: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 14,
+    fontWeight: '700',
     color: Colors.onSurface,
   },
   prefDesc: {
-    fontSize: 11,
+    fontSize: 12,
     color: Colors.onSurfaceVariant,
-    marginTop: 1,
+    marginTop: 2,
+    paddingRight: 12,
   },
   preferenceDivider: {
     height: 1,
-    backgroundColor: Colors.surfaceContainerLow,
-    marginVertical: 4,
+    backgroundColor: Colors.surfaceContainer,
+    marginVertical: 8,
   },
   actionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
-    gap: 10,
+    paddingVertical: 10,
+    gap: 12,
   },
   actionRowText: {
     flex: 1,
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '600',
     color: Colors.onSurface,
   },
@@ -429,6 +454,5 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: Colors.outline,
     marginTop: 8,
-    marginBottom: 16,
   },
 });
