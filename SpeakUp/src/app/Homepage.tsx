@@ -218,6 +218,9 @@ export default function HomeScreen() {
   // Compute real per-account metrics from user's history
   const extractedHistoryScores = localHistory
     .map((h) => {
+      if (typeof h.review?.overall_score === 'number') {
+        return Math.min(100, Math.max(0, h.review.overall_score));
+      }
       const m = (h.speech_review || '').match(/(?:Skor|Score|Nilai)[^\d]*(\d{1,3})/i);
       return m ? Math.min(100, Math.max(0, parseInt(m[1], 10))) : null;
     })
@@ -239,7 +242,9 @@ export default function HomeScreen() {
     if (localHistory.length > 0) {
       const paces = localHistory
         .map((h) => {
-          const words = (h.annotated_transcript || '')
+          if (typeof h.wpm === 'number' && h.wpm > 0) return h.wpm;
+          if (typeof h.review?.wpm === 'number' && h.review.wpm > 0) return h.review.wpm;
+          const words = (h.transcript || h.annotated_transcript || '')
             .replace(/[\^\\~\-!?]/g, '')
             .trim()
             .split(/\s+/)
@@ -514,17 +519,21 @@ export default function HomeScreen() {
 
                       <View style={styles.speechDetails}>
                         <Text style={styles.speechTitle} numberOfLines={1}>
-                          {item.filename || 'Speech Evaluation'}
+                          {item.file_name || item.filename || 'Speech Evaluation'}
                         </Text>
                         <Text style={styles.speechMeta}>
-                          Konteks: {item.event_context.toUpperCase()} • {durationText}
+                          Konteks: {(item.event_context || 'umum').toUpperCase()} • {durationText}
                         </Text>
                       </View>
 
                       <View style={styles.speechScoreCol}>
                         <View style={styles.scorePill}>
                           <Ionicons name="sparkles" size={11} color="#004D40" />
-                          <Text style={styles.scorePillText}>AI Reviewed</Text>
+                          <Text style={styles.scorePillText}>
+                            {typeof item.review?.overall_score === 'number'
+                              ? `${item.review.overall_score}/100`
+                              : 'AI Reviewed'}
+                          </Text>
                         </View>
                         <Text style={styles.gradeSubtitle}>
                           {item.source_type === 'recording' ? 'Live Mic' : 'Upload File'}
@@ -535,7 +544,10 @@ export default function HomeScreen() {
                     <TouchableOpacity
                       style={{ padding: 8, marginLeft: 4 }}
                       onPress={() =>
-                        handleDeleteHistoryItem(item.history_id, item.filename || 'Speech Evaluation')
+                        handleDeleteHistoryItem(
+                          item.history_id,
+                          item.file_name || item.filename || 'Speech Evaluation'
+                        )
                       }
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
