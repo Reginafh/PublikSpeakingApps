@@ -191,6 +191,14 @@ export default function RecordingScreen() {
     if (userId) {
       try {
         setEvaluationStatusText('Gemini sedang menganalisis intonasi, pitch & filler words...');
+        const selectedObjectives = objectives
+          .filter((o) => o.completed)
+          .map((o) => o.title);
+        const keyObjectivesToSend =
+          selectedObjectives.length > 0
+            ? selectedObjectives
+            : objectives.map((o) => o.title);
+
         const response = await ApiService.uploadAudio({
           userId,
           eventContext,
@@ -198,6 +206,7 @@ export default function RecordingScreen() {
           fileUri: audioUriToSubmit,
           filename: fileNameToSubmit || 'recording.m4a',
           mimeType: mimeTypeToSubmit,
+          keyObjectives: keyObjectivesToSend,
         });
 
         await LocalHistoryStorage.saveHistoryItem(userId, {
@@ -212,7 +221,12 @@ export default function RecordingScreen() {
         });
         return;
       } catch (backendError: any) {
-        console.warn('FastAPI backend error, falling back to local evaluation:', backendError.message);
+        setIsEvaluating(false);
+        Alert.alert(
+          'Upload ke Backend Gagal',
+          backendError.message || 'Tidak dapat terhubung ke server FastAPI.'
+        );
+        return;
       }
     }
 
