@@ -144,7 +144,9 @@ export default function EvaluationScreen() {
   };
 
   const extractedScore = backendRecord
-    ? extractScoreFromReview(backendRecord.speech_review)
+    ? typeof backendRecord.review?.overall_score === 'number'
+      ? Math.min(100, Math.max(0, backendRecord.review.overall_score))
+      : extractScoreFromReview(backendRecord.speech_review)
     : localSpeech?.overallScore ?? 85;
 
   const durationText = backendRecord
@@ -152,33 +154,64 @@ export default function EvaluationScreen() {
     : localSpeech?.durationDisplay || '2m 15s';
 
   const titleText = backendRecord
-    ? backendRecord.filename || `Evaluasi ${backendRecord.event_context.toUpperCase()}`
+    ? backendRecord.file_name ||
+      backendRecord.filename ||
+      `Evaluasi ${(backendRecord.event_context || 'UMUM').toUpperCase()}`
     : localSpeech?.title || 'Speech Evaluation';
 
   const contextLabel = backendRecord
-    ? backendRecord.event_context.toUpperCase()
+    ? (backendRecord.event_context || 'UMUM').toUpperCase()
     : localSpeech?.scenario || 'SESSION';
+
+  const backendTranscript =
+    backendRecord?.transcript || backendRecord?.annotated_transcript || '';
 
   // Compute Speaking Pace (WPM) & Filler Words for Evaluation UI
   const computedMetrics = (() => {
     if (backendRecord) {
-      const clean = (backendRecord.annotated_transcript || '').replace(/[\^\\~\-!?]/g, ' ');
+      const review = backendRecord.review;
+      const clean = backendTranscript.replace(/[\^\\~\-!?]/g, ' ');
       const words = clean.trim().split(/\s+/).filter(Boolean);
       const mins = Math.max((backendRecord.duration_seconds || 60) / 60, 0.1);
-      const wpm = words.length > 0 ? Math.round(words.length / mins) : 0;
+      const fallbackWpm = words.length > 0 ? Math.round(words.length / mins) : 0;
+      const wpm =
+        typeof review?.wpm === 'number'
+          ? review.wpm
+          : typeof backendRecord.wpm === 'number'
+          ? backendRecord.wpm
+          : fallbackWpm;
+
+      const breakdown =
+        review?.filler_words_breakdown || backendRecord.filler_words || [];
+
+      if (breakdown.length > 0 || typeof review?.total_filler_words === 'number' || typeof backendRecord.total_filler_words === 'number') {
+        const total =
+          review?.total_filler_words ??
+          backendRecord.total_filler_words ??
+          breakdown.reduce((sum, item) => sum + (item.count || 0), 0);
+        return {
+          wpm,
+          wpmStatus: review?.wpm_status,
+          fillerCount: total,
+          fillerList: breakdown.map((item) => `"${item.word}" (${item.count}x)`),
+        };
+      }
+
       const fillerMatches =
         clean.match(/\b(um|uh|eh|ee|emm|erm|anu|like|you know|actually|basically|gitu)\b/gi) || [];
       const uniqueFillers = Array.from(new Set(fillerMatches.map((w) => w.toLowerCase())));
       return {
         wpm,
+        wpmStatus: review?.wpm_status,
         fillerCount: fillerMatches.length,
-        fillerList: uniqueFillers,
+        fillerList: uniqueFillers.map((w) => `"${w}"`),
       };
     }
     return {
       wpm: localSpeech?.wpm ?? 0,
+      wpmStatus: undefined as string | undefined,
       fillerCount: localSpeech?.fillerWordsCount ?? 0,
-      fillerList: Array.from(new Set((localSpeech?.fillerWords || []).map((f) => f.word))),
+      fillerList: Array.from(new Set((localSpeech?.fillerWords || []).map((f) => `"${f.word}"`))),
     };
   })();
 
@@ -331,11 +364,13 @@ export default function EvaluationScreen() {
                 <Text style={styles.hudMetricUnit}>wpm</Text>
               </View>
               <Text style={styles.hudStatusText}>
-                {computedMetrics.wpm === 0
+                {computedMetrics.wpmStatus
+                  ? computedMetrics.wpmStatus
+                  : computedMetrics.wpm === 0
                   ? 'No pace data'
-                  : computedMetrics.wpm >= 125 && computedMetrics.wpm <= 165
+                  : computedMetrics.wpm >= 120 && computedMetrics.wpm <= 150
                   ? 'Optimal cadence'
-                  : computedMetrics.wpm < 125
+                  : computedMetrics.wpm < 120
                   ? 'Slightly slow'
                   : 'Slightly fast'}
               </Text>
@@ -352,16 +387,16 @@ export default function EvaluationScreen() {
                 </Text>
                 <Text style={[styles.hudMetricUnit, { color: Colors.tertiary }]}>detected</Text>
               </View>
-              <Text style={styles.hudStatusText} numberOfLines={1}>
+              <Text style={styles.hudStatusText} numberOfLines={2}>
                 {computedMetrics.fillerList.length > 0
-                  ? computedMetrics.fillerList.map((w) => `"${w}"`).join(', ')
+                  ? computedMetrics.fillerList.join(', ')
                   : 'Zero fillers detected'}
               </Text>
             </View>
           </View>
 
-          {/* BACKEND SECTION: Annotated Pitch Transcript (Upload.py Phase 1) */}
-          {backendRecord?.annotated_transcript ? (
+          {/* BACKEND SECTION: Annotated Pitch Transcript (Upload.py Stage 1) */}
+          {backendTranscript ? (
             <View style={styles.card}>
               <View style={styles.cardHeaderTitleRow}>
                 <View style={styles.pitchIconBox}>
@@ -382,12 +417,139 @@ export default function EvaluationScreen() {
                 <Text style={styles.legendItem}>✦ Tegas (`!`)</Text>
               </View>
 
-              {renderAnnotatedTranscript(backendRecord.annotated_transcript)}
+              {renderAnnotatedTranscript(backendTranscript)}
             </View>
           ) : null}
 
-          {/* BACKEND SECTION: Full AI Speech Review (Upload.py Phase 2) */}
-          {backendRecord?.speech_review ? (
+          {/* BACKEND SECTION: Structured LLM Evaluation & Improvement Suggestions (Upload.py Stage 2) */}
+          {backendRecord?.review ? (
+            <>
+              {/* 1. AI Evaluation Summary & Pacing/Pitch Notes */}
+              <View style={styles.card}>
+                <View style={styles.cardHeaderTitleRow}>
+                  <View style={styles.aiCoachingIconBox}>
+                    <Ionicons name="school" size={16} color={Colors.primary} />
+                  </View>
+                  <Text style={styles.sectionTitle}>Evaluasi AI &amp; Ringkasan</Text>
+                  <View style={styles.actionsPill}>
+                    <Text style={styles.actionsPillText}>{contextLabel}</Text>
+                  </View>
+                </View>
+
+                {backendRecord.review.summary ? (
+                  <View style={styles.reviewMarkdownBox}>
+                    <Text style={styles.reviewMarkdownText}>{backendRecord.review.summary}</Text>
+                  </View>
+                ) : null}
+
+                {backendRecord.review.pacing_and_pitch_notes ? (
+                  <View style={[styles.reviewMarkdownBox, { marginTop: 10, backgroundColor: Colors.surfaceContainerLow }]}>
+                    <Text style={[styles.cardSubtitleNotice, { fontWeight: '700', color: Colors.primary, marginBottom: 4 }]}>
+                      Catatan Tempo &amp; Intonasi
+                    </Text>
+                    <Text style={styles.reviewMarkdownText}>
+                      {backendRecord.review.pacing_and_pitch_notes}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+
+              {/* 2. Key Strengths */}
+              {backendRecord.review.strengths && backendRecord.review.strengths.length > 0 ? (
+                <View style={styles.card}>
+                  <View style={styles.cardHeaderTitleRow}>
+                    <View style={styles.strengthIconBox}>
+                      <Ionicons name="thumbs-up" size={16} color={Colors.secondary} />
+                    </View>
+                    <Text style={styles.sectionTitle}>Kelebihan Pembicara</Text>
+                  </View>
+                  <View style={styles.strengthsList}>
+                    {backendRecord.review.strengths.map((item, idx) => (
+                      <View key={idx} style={styles.strengthItem}>
+                        <Ionicons
+                          name="checkmark-circle"
+                          size={18}
+                          color={Colors.secondary}
+                          style={{ marginTop: 1 }}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.strengthItemTitle}>{item}</Text>
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* 3. LLM Improvement Suggestions */}
+              {backendRecord.review.areas_to_improve &&
+              backendRecord.review.areas_to_improve.length > 0 ? (
+                <View style={styles.card}>
+                  <View style={styles.cardHeaderTitleRow}>
+                    <View style={styles.aiCoachingIconBox}>
+                      <Ionicons name="sparkles" size={16} color={Colors.primary} />
+                    </View>
+                    <Text style={styles.sectionTitle}>Saran Perbaikan (LLM)</Text>
+                    <View style={styles.actionsPill}>
+                      <Text style={styles.actionsPillText}>
+                        {backendRecord.review.areas_to_improve.length} Saran
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.suggestionsList}>
+                    {backendRecord.review.areas_to_improve.map((suggestion, idx) => (
+                      <View
+                        key={idx}
+                        style={[styles.suggestionItem, { borderLeftColor: Colors.primary }]}
+                      >
+                        <View style={styles.suggestionCategoryRow}>
+                          <Ionicons name="bulb-outline" size={14} color={Colors.primary} />
+                          <Text style={[styles.suggestionCategoryText, { color: Colors.primary }]}>
+                            SARAN #{idx + 1}
+                          </Text>
+                        </View>
+                        <Text style={[styles.suggestionDesc, { marginTop: 0, color: Colors.onSurface, fontSize: 12 }]}>
+                          {suggestion}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* 4. Key Objectives Checklist Evaluation */}
+              {backendRecord.review.objectives_evaluation &&
+              backendRecord.review.objectives_evaluation.length > 0 ? (
+                <View style={styles.card}>
+                  <View style={styles.cardHeaderTitleRow}>
+                    <Ionicons name="checkbox-outline" size={18} color={Colors.primary} />
+                    <Text style={styles.sectionTitle}>Evaluasi Key Objectives</Text>
+                  </View>
+
+                  <View style={styles.strengthsList}>
+                    {backendRecord.review.objectives_evaluation.map((obj, idx) => (
+                      <View key={idx} style={styles.strengthItem}>
+                        <Ionicons
+                          name={obj.achieved ? 'checkmark-circle' : 'close-circle'}
+                          size={18}
+                          color={obj.achieved ? Colors.secondary : Colors.error}
+                          style={{ marginTop: 1 }}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.strengthItemTitle}>{obj.objective}</Text>
+                          {obj.feedback ? (
+                            <Text style={styles.strengthItemDesc}>{obj.feedback}</Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </>
+          ) : backendRecord?.speech_review ? (
+            /* Legacy plain-text AI Speech Review fallback */
             <View style={styles.card}>
               <View style={styles.cardHeaderTitleRow}>
                 <View style={styles.aiCoachingIconBox}>
